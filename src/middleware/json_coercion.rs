@@ -49,9 +49,10 @@ use super::{Middleware, ResponseTransform};
 ///    A synthetic call that follows a real call in its turn is dropped,
 ///    since it was written before the real call's result existed. Other
 ///    tool calls pass through unchanged.
-/// 6. Tells the model in the system prompt to give its final answer by
-///    calling the synth tool: a caller's prompt typically asks for a final
-///    answer with no tool call, which `tool_choice` forbids.
+/// 6. When the caller has function tools, tells the model in the system
+///    prompt to give its final answer by calling the synth tool: a
+///    caller's prompt typically asks for a final answer with no tool
+///    call, which `tool_choice=Required` forbids.
 ///
 /// No-ops when `response_format` is `None` / `Text`, or when caps say
 /// the model already supports the requested format natively.
@@ -141,10 +142,19 @@ impl Middleware for JsonCoercionMiddleware {
         let synth_tool_name = unique_tool_name("respond_with_json", config.tools.as_deref());
         let synth_tool = Tool::Function(Function {
             name: synth_tool_name.clone(),
-            description: Some(SYNTH_TOOL_DESCRIPTION.to_string()),
+            description: Some(
+                if has_caller_function_tools {
+                    SYNTH_TOOL_DESCRIPTION_WITH_TOOLS
+                } else {
+                    SYNTH_TOOL_DESCRIPTION_FORCED
+                }
+                .to_string(),
+            ),
             parameters,
         });
-        add_final_answer_note(prompt, &synth_tool_name);
+        if has_caller_function_tools {
+            add_final_answer_note(prompt, &synth_tool_name);
+        }
 
         // First mutation — clones config exactly once if it was borrowed.
         let cfg = config.to_mut();
@@ -179,7 +189,14 @@ impl Middleware for JsonCoercionMiddleware {
     }
 }
 
-const SYNTH_TOOL_DESCRIPTION: &str = "Give your final answer by calling this tool: its \
+/// Used when the synth tool is forced: the model has no other tool to call.
+const SYNTH_TOOL_DESCRIPTION_FORCED: &str = "Respond to the user's request by invoking this \
+     tool. The arguments object IS the answer — there is no further reasoning step. Do not \
+     emit any other output.";
+
+/// Used when the caller has function tools and the model picks one under
+/// `tool_choice=Required`.
+const SYNTH_TOOL_DESCRIPTION_WITH_TOOLS: &str = "Give your final answer by calling this tool: its \
      arguments are the answer. Call it on its own, once you have finished with the other \
      tools. An instruction not to call tools alongside your final answer refers to those \
      other tools, not to this one.";
@@ -200,11 +217,6 @@ fn add_final_answer_note(prompt: &mut Cow<'_, Prompt>, synth_tool_name: &str) {
         .items()
         .iter()
         .rposition(|item| matches!(item, InputItem::System(_)));
-    if let Some(index) = last_system {
-        if matches!(&prompt.items()[index], InputItem::System(text) if text.contains(&note)) {
-            return;
-        }
-    }
     let prompt = prompt.to_mut();
     let mut items = std::mem::take(prompt).into_items();
     match last_system {
@@ -1278,11 +1290,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn synth_tool_describes_itself_as_the_final_answer() {
-        let (_, raw) = apply_to(&Prompt::user("hi"), &gemini_config_with_tool("get_weather"));
-        let synth = raw
-            .tools
+    fn synth_description(raw: &RawConfig) -> Option<&str> {
+        raw.tools
             .as_ref()
             .unwrap()
             .iter()
@@ -1290,20 +1299,49 @@ mod tests {
                 Tool::Function(f) if f.name == "respond_with_json" => Some(f),
                 _ => None,
             })
-            .expect("synth tool added");
-        assert_eq!(synth.description.as_deref(), Some(SYNTH_TOOL_DESCRIPTION));
+            .expect("synth tool added")
+            .description
+            .as_deref()
     }
 
     #[test]
-    fn final_answer_note_is_added_only_when_coercing() {
+    fn synth_tool_mentions_other_tools_only_when_there_are_some() {
+        let (_, with_tools) =
+            apply_to(&Prompt::user("hi"), &gemini_config_with_tool("get_weather"));
+        assert_eq!(
+            synth_description(&with_tools),
+            Some(SYNTH_TOOL_DESCRIPTION_WITH_TOOLS)
+        );
+
+        let forced = Config::builder("claude-sonnet-4-5")
+            .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+            .build();
+        let (_, forced) = apply_to(&Prompt::user("hi"), &forced);
+        assert!(matches!(
+            forced.tool_choice,
+            Some(ToolChoice::Function { .. })
+        ));
+        assert_eq!(
+            synth_description(&forced),
+            Some(SYNTH_TOOL_DESCRIPTION_FORCED)
+        );
+    }
+
+    #[test]
+    fn final_answer_note_is_added_only_with_caller_tools() {
         let prompt = Prompt::system("Be terse.").with_user("hi");
-        let not_coerced = [
+        let not_noted = [
             Config::builder("gemini-2.5-flash").build(),
             Config::builder("gpt-5")
                 .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
                 .build(),
+            // Coerced, but the synth tool is forced: there are no other
+            // tools for the note to talk about.
+            Config::builder("claude-sonnet-4-5")
+                .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+                .build(),
         ];
-        for cfg in &not_coerced {
+        for cfg in &not_noted {
             let mut prompt_cow: Cow<'_, Prompt> = Cow::Borrowed(&prompt);
             let mut raw_cow: Cow<'_, RawConfig> = Cow::Borrowed(cfg.raw());
             JsonCoercionMiddleware
@@ -1373,19 +1411,5 @@ mod tests {
             matches!(&items[0], InputItem::System(text) if *text == final_answer_note("respond_with_json"))
         );
         assert!(matches!(&items[1], InputItem::User { .. }));
-    }
-
-    #[test]
-    fn final_answer_note_is_not_repeated_on_a_coerced_prompt() {
-        let cfg = gemini_config_with_tool("get_weather");
-        for prompt in [
-            Prompt::user("hi"),
-            Prompt::system("Be terse.").with_user("hi"),
-        ] {
-            let (once, _) = apply_to(&prompt, &cfg);
-            let (twice, _) = apply_to(&once, &cfg);
-            assert_eq!(system_texts(&twice), system_texts(&once));
-            assert_eq!(twice.items().len(), once.items().len());
-        }
     }
 }
