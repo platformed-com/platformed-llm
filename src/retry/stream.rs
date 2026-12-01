@@ -211,7 +211,7 @@ impl Stream for RetryingResponse<'_> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use futures_util::StreamExt;
 
@@ -435,8 +435,32 @@ mod tests {
         assert_eq!(items, ["done", "complete "]);
     }
 
+    /// Everything logged at `warn` or above while the guard lives.
+    fn capture_warnings() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(logged.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (tracing::subscriber::set_default(subscriber), logged)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn buffer_returns_the_successful_attempt_alone() {
+        let (_guard, logged) = capture_warnings();
         let provider = MockProvider::builder()
             .reply(MockResponse::text("stale text").with_stream_error(Error::rate_limit(None, "x")))
             .reply(MockResponse::text("fresh").usage(Usage {
@@ -457,6 +481,13 @@ mod tests {
         assert_eq!(
             (response.usage.input_tokens, response.usage.output_tokens),
             (3, 5)
+        );
+        let logged = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("retrying after transient failure")
+                && logged.contains("attempt=1")
+                && logged.contains("delay_ms=1000"),
+            "{logged}"
         );
     }
 
