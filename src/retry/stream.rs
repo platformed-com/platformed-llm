@@ -139,9 +139,9 @@ impl<'a> RetryingResponse<'a> {
     /// Route a failed attempt through the policy: either a reset and a
     /// backoff, or the end of the stream.
     fn fail(&mut self, error: Error) -> Result<RetryEvent, Error> {
-        self.accumulator = ResponseAccumulator::new();
         match self.policy.delay_after(&error, self.attempt) {
             Some(delay) => {
+                self.accumulator = ResponseAccumulator::new();
                 self.state = State::BackingOff(Box::pin(tokio::time::sleep(delay)));
                 Ok(RetryEvent::Reset(RetryAttempt {
                     attempt: self.attempt,
@@ -351,6 +351,7 @@ mod tests {
         assert!(matches!(stream.next().await, Some(Err(Error::Auth { .. }))));
         assert!(stream.next().await.is_none());
         assert_eq!(log.len(), 1);
+        assert_eq!(stream.into_partial().text(), "partial");
     }
 
     #[tokio::test(start_paused = true)]
