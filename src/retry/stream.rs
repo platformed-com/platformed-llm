@@ -74,6 +74,13 @@ type Attempt<'a> = Box<dyn FnMut() -> BoxFuture<'a, Result<Response, Error>> + S
 /// consumer that stops reading, on purpose or at the end of the stream,
 /// recovers what the current attempt has produced with
 /// [`RetryingResponse::into_partial`].
+///
+/// # Runtime requirements
+///
+/// Backs off via [`tokio::time::sleep`]; consumers on a `current_thread`
+/// runtime must enable time on their builder (`Builder::new_current_thread().enable_time()`).
+/// `#[tokio::main]` and `Builder::new_multi_thread().enable_all()`
+/// already do this.
 pub struct RetryingResponse<'a> {
     policy: RetryPolicy,
     attempt: u32,
