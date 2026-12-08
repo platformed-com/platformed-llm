@@ -71,8 +71,9 @@ type Attempt<'a> = Box<dyn FnMut() -> BoxFuture<'a, Result<Response, Error>> + S
 /// [`Error::StreamTruncated`].
 ///
 /// Dropping the stream cancels it, including a backoff in progress. A
-/// consumer that stops reading on purpose recovers what the current
-/// attempt has produced so far with [`RetryingResponse::into_partial`].
+/// consumer that stops reading, on purpose or at the end of the stream,
+/// recovers what the current attempt has produced with
+/// [`RetryingResponse::into_partial`].
 pub struct RetryingResponse<'a> {
     policy: RetryPolicy,
     attempt: u32,
@@ -86,6 +87,9 @@ enum State<'a> {
     Streaming(BoxStream<'static, Result<StreamEvent, Error>>),
     BackingOff(Pin<Box<tokio::time::Sleep>>),
     Completing,
+    /// After `Complete`, keeping the response it carried for
+    /// [`RetryingResponse::into_partial`].
+    Completed(CompleteResponse),
     Finished,
 }
 
@@ -130,10 +134,14 @@ impl<'a> RetryingResponse<'a> {
 
     /// The response the current attempt has accumulated so far, with the
     /// [`crate::FinishReason::Incomplete`] finish reason unless its `Done`
-    /// has arrived. Empty after a [`RetryEvent::Reset`] or
-    /// [`RetryEvent::Complete`].
+    /// has arrived. Empty after a [`RetryEvent::Reset`], until the next
+    /// attempt streams; after [`RetryEvent::Complete`], the response it
+    /// carried.
     pub fn into_partial(self) -> CompleteResponse {
-        self.accumulator.finalize()
+        match self.state {
+            State::Completed(response) => response,
+            _ => self.accumulator.finalize(),
+        }
     }
 
     /// Route a failed attempt through the policy: either a reset and a
@@ -197,11 +205,11 @@ impl Stream for RetryingResponse<'_> {
                     continue;
                 }
                 State::Completing => {
-                    this.state = State::Finished;
                     let response = std::mem::take(&mut this.accumulator).finalize();
+                    this.state = State::Completed(response.clone());
                     return Poll::Ready(Some(Ok(RetryEvent::Complete(response))));
                 }
-                State::Finished => return Poll::Ready(None),
+                State::Completed(_) | State::Finished => return Poll::Ready(None),
             };
             return Poll::Ready(Some(this.fail(failure)));
         }
@@ -527,6 +535,23 @@ mod tests {
 
         assert_eq!(partial.text(), "one two ");
         assert_eq!(partial.finish_reason, FinishReason::Incomplete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn into_partial_after_complete_returns_the_finished_response() {
+        let provider = MockProvider::builder()
+            .chunking(Chunking::None)
+            .reply(MockResponse::text("stale").with_stream_error(Error::rate_limit(None, "x")))
+            .reply("whole")
+            .build();
+        let (prompt, config) = (Prompt::user("hi"), config());
+        let mut stream = generate_with_retry(&provider, &prompt, &config, policy(4));
+
+        while stream.next().await.is_some() {}
+        let response = stream.into_partial();
+
+        assert_eq!(response.text(), "whole");
+        assert_eq!(response.finish_reason, FinishReason::Stop);
     }
 
     #[tokio::test(start_paused = true)]
