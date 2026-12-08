@@ -18,7 +18,9 @@ use std::hash::{Hash, Hasher};
 
 use futures_util::stream::StreamExt;
 
-use crate::types::{FinishReason, Function, PartKind, RawConfig, ResponseFormat, Tool, ToolChoice};
+use crate::types::{
+    FinishReason, Function, InputItem, PartKind, RawConfig, ResponseFormat, Tool, ToolChoice,
+};
 use crate::{Capabilities, Error, Prompt, Response, StreamEvent};
 
 use super::tool_turn::reindex;
@@ -47,6 +49,10 @@ use super::{Middleware, ResponseTransform};
 ///    A synthetic call that follows a real call in its turn is dropped,
 ///    since it was written before the real call's result existed. Other
 ///    tool calls pass through unchanged.
+/// 6. When the caller has function tools, tells the model in the system
+///    prompt to give its final answer by calling the synth tool: a
+///    caller's prompt typically asks for a final answer with no tool
+///    call, which `tool_choice=Required` forbids.
 ///
 /// No-ops when `response_format` is `None` / `Text`, or when caps say
 /// the model already supports the requested format natively.
@@ -67,7 +73,7 @@ impl Middleware for JsonCoercionMiddleware {
 
     fn apply<'a>(
         &self,
-        _prompt: &mut Cow<'a, Prompt>,
+        prompt: &mut Cow<'a, Prompt>,
         config: &mut Cow<'a, RawConfig>,
         caps: &Capabilities,
     ) -> Result<Option<ResponseTransform>, Error> {
@@ -137,13 +143,18 @@ impl Middleware for JsonCoercionMiddleware {
         let synth_tool = Tool::Function(Function {
             name: synth_tool_name.clone(),
             description: Some(
-                "Respond to the user's request by invoking this tool. The arguments object \
-                 IS the answer — there is no further reasoning step. Do not emit any other \
-                 output."
-                    .to_string(),
+                if has_caller_function_tools {
+                    SYNTH_TOOL_DESCRIPTION_WITH_TOOLS
+                } else {
+                    SYNTH_TOOL_DESCRIPTION_FORCED
+                }
+                .to_string(),
             ),
             parameters,
         });
+        if has_caller_function_tools {
+            add_final_answer_note(prompt, &synth_tool_name);
+        }
 
         // First mutation — clones config exactly once if it was borrowed.
         let cfg = config.to_mut();
@@ -176,6 +187,48 @@ impl Middleware for JsonCoercionMiddleware {
         });
         Ok(Some(transform))
     }
+}
+
+/// Used when the synth tool is forced: the model has no other tool to call.
+const SYNTH_TOOL_DESCRIPTION_FORCED: &str = "Respond to the user's request by invoking this \
+     tool. The arguments object IS the answer — there is no further reasoning step. Do not \
+     emit any other output.";
+
+/// Used when the caller has function tools and the model picks one under
+/// `tool_choice=Required`.
+const SYNTH_TOOL_DESCRIPTION_WITH_TOOLS: &str = "Give your final answer by calling this tool: its \
+     arguments are the answer. Call it on its own, once you have finished with the other \
+     tools. An instruction not to call tools alongside your final answer refers to those \
+     other tools, not to this one.";
+
+fn final_answer_note(synth_tool_name: &str) -> String {
+    format!(
+        "Give your structured final answer by calling the `{synth_tool_name}` tool, on its \
+         own, once you have finished with the other tools. Its arguments are your answer."
+    )
+}
+
+/// Appends the note to the caller's last `System` item, adding one only when
+/// there is none: Gemini and Anthropic keep only the last, so a second item
+/// would replace the caller's.
+fn add_final_answer_note(prompt: &mut Cow<'_, Prompt>, synth_tool_name: &str) {
+    let note = final_answer_note(synth_tool_name);
+    let last_system = prompt
+        .items()
+        .iter()
+        .rposition(|item| matches!(item, InputItem::System(_)));
+    let prompt = prompt.to_mut();
+    let mut items = std::mem::take(prompt).into_items();
+    match last_system {
+        Some(index) => {
+            if let InputItem::System(text) = &mut items[index] {
+                text.push_str("\n\n");
+                text.push_str(&note);
+            }
+        }
+        None => items.insert(0, InputItem::System(note)),
+    }
+    *prompt = Prompt::new().with_items(items);
 }
 
 /// Find a tool name that doesn't collide with any caller-supplied
@@ -1198,5 +1251,165 @@ mod tests {
             assert_eq!(response.finish_reason, reason);
             assert!(response.content.is_empty());
         }
+    }
+
+    fn gemini_config_with_tool(tool_name: &str) -> Config {
+        ConfigBuilder::new("gemini-2.5-flash")
+            .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+            .tools(vec![Tool::Function(Function {
+                name: tool_name.to_string(),
+                description: None,
+                parameters: std::borrow::Cow::Owned(
+                    serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                ),
+            })])
+            .build()
+    }
+
+    fn apply_to(prompt: &Prompt, cfg: &Config) -> (Prompt, RawConfig) {
+        let mut prompt_cow: Cow<'_, Prompt> = Cow::Borrowed(prompt);
+        let mut raw_cow: Cow<'_, RawConfig> = Cow::Borrowed(cfg.raw());
+        JsonCoercionMiddleware
+            .apply(
+                &mut prompt_cow,
+                &mut raw_cow,
+                &Capabilities::for_model(&cfg.raw().model),
+            )
+            .unwrap();
+        (prompt_cow.into_owned(), raw_cow.into_owned())
+    }
+
+    fn system_texts(prompt: &Prompt) -> Vec<&str> {
+        prompt
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::System(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn synth_description(raw: &RawConfig) -> Option<&str> {
+        raw.tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find_map(|t| match t {
+                Tool::Function(f) if f.name == "respond_with_json" => Some(f),
+                _ => None,
+            })
+            .expect("synth tool added")
+            .description
+            .as_deref()
+    }
+
+    #[test]
+    fn synth_tool_mentions_other_tools_only_when_there_are_some() {
+        let (_, with_tools) =
+            apply_to(&Prompt::user("hi"), &gemini_config_with_tool("get_weather"));
+        assert_eq!(
+            synth_description(&with_tools),
+            Some(SYNTH_TOOL_DESCRIPTION_WITH_TOOLS)
+        );
+
+        let forced = Config::builder("claude-sonnet-4-5")
+            .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+            .build();
+        let (_, forced) = apply_to(&Prompt::user("hi"), &forced);
+        assert!(matches!(
+            forced.tool_choice,
+            Some(ToolChoice::Function { .. })
+        ));
+        assert_eq!(
+            synth_description(&forced),
+            Some(SYNTH_TOOL_DESCRIPTION_FORCED)
+        );
+    }
+
+    #[test]
+    fn final_answer_note_is_added_only_with_caller_tools() {
+        let prompt = Prompt::system("Be terse.").with_user("hi");
+        let not_noted = [
+            Config::builder("gemini-2.5-flash").build(),
+            Config::builder("gpt-5")
+                .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+                .build(),
+            // Coerced, but the synth tool is forced: there are no other
+            // tools for the note to talk about.
+            Config::builder("claude-sonnet-4-5")
+                .response_format(json_schema_rf("X", r#"{"type":"object"}"#))
+                .build(),
+        ];
+        for cfg in &not_noted {
+            let mut prompt_cow: Cow<'_, Prompt> = Cow::Borrowed(&prompt);
+            let mut raw_cow: Cow<'_, RawConfig> = Cow::Borrowed(cfg.raw());
+            JsonCoercionMiddleware
+                .apply(
+                    &mut prompt_cow,
+                    &mut raw_cow,
+                    &Capabilities::for_model(&cfg.raw().model),
+                )
+                .unwrap();
+            assert!(matches!(prompt_cow, Cow::Borrowed(_)));
+        }
+
+        let (coerced, _) = apply_to(&prompt, &gemini_config_with_tool("get_weather"));
+        assert_eq!(
+            system_texts(&coerced),
+            [format!(
+                "Be terse.\n\n{}",
+                final_answer_note("respond_with_json")
+            )]
+        );
+    }
+
+    #[test]
+    fn final_answer_note_names_the_unique_synth_tool() {
+        let (prompt, raw) = apply_to(
+            &Prompt::system("Be terse.").with_user("hi"),
+            &gemini_config_with_tool("respond_with_json"),
+        );
+        assert!(raw
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|t| matches!(t, Tool::Function(f) if f.name == "respond_with_json_2")));
+        assert_eq!(
+            system_texts(&prompt),
+            [format!(
+                "Be terse.\n\n{}",
+                final_answer_note("respond_with_json_2")
+            )]
+        );
+        assert!(system_texts(&prompt)[0].contains("`respond_with_json_2`"));
+    }
+
+    #[test]
+    fn final_answer_note_is_appended_to_the_last_system_item() {
+        let prompt = Prompt::system("First.")
+            .with_user("hi")
+            .with_system("Second.");
+        let (coerced, _) = apply_to(&prompt, &gemini_config_with_tool("get_weather"));
+        assert_eq!(coerced.items().len(), 3);
+        assert_eq!(
+            system_texts(&coerced),
+            [
+                "First.".to_string(),
+                format!("Second.\n\n{}", final_answer_note("respond_with_json")),
+            ]
+        );
+    }
+
+    #[test]
+    fn final_answer_note_is_inserted_when_the_prompt_has_no_system_item() {
+        let (coerced, _) = apply_to(&Prompt::user("hi"), &gemini_config_with_tool("get_weather"));
+        let items = coerced.items();
+        assert_eq!(items.len(), 2);
+        assert!(
+            matches!(&items[0], InputItem::System(text) if *text == final_answer_note("respond_with_json"))
+        );
+        assert!(matches!(&items[1], InputItem::User { .. }));
     }
 }
